@@ -1,8 +1,27 @@
 //! Decides the "normal" (no rule active) colour setting for a given time.
 
 use crate::color::{ColorSetting, lerp};
-use crate::config::{Config, Schedule, ScheduleMode, parse_hhmm};
+use crate::config::{Color, Config, Schedule, ScheduleMode, parse_hhmm};
 use chrono::{DateTime, Datelike, Local, TimeDelta, Timelike, Utc};
+use std::cell::RefCell;
+
+/// The value of `slot` for `key`, computed only when the key differs from last time.
+/// Windows looks the time zone rules up again for every local time conversion, so searching a
+/// whole day by the minute is too slow to repeat on every tray poll or settings window frame.
+fn remember<K: PartialEq, V: Copy>(
+    slot: &RefCell<Option<(K, V)>>,
+    key: K,
+    compute: impl FnOnce() -> V,
+) -> V {
+    if let Some((k, v)) = &*slot.borrow()
+        && *k == key
+    {
+        return *v;
+    }
+    let v = compute();
+    *slot.borrow_mut() = Some((key, v));
+    v
+}
 
 /// Sun elevation (degrees) at/above which it's full day, and at/below which it's full night.
 const SOLAR_DAY_ELEVATION: f64 = 3.0;
@@ -135,7 +154,14 @@ pub fn schedule_solar_times(s: &Schedule, day: chrono::NaiveDate) -> SolarTimes 
     }
 }
 
+/// Remembers the last answer, for the settings window to call every frame.
 pub fn solar_times(lat: f64, lon: f64, day: chrono::NaiveDate) -> SolarTimes {
+    type Slot = RefCell<Option<((f64, f64, chrono::NaiveDate), SolarTimes)>>;
+    thread_local!(static LAST: Slot = const { RefCell::new(None) });
+    LAST.with(|slot| remember(slot, (lat, lon, day), || find_solar_times(lat, lon, day)))
+}
+
+fn find_solar_times(lat: f64, lon: f64, day: chrono::NaiveDate) -> SolarTimes {
     use chrono::TimeZone;
     let at = |m: u32| {
         let t = day.and_hms_opt(m / 60, m % 60, 0).expect("valid time");
@@ -206,7 +232,17 @@ pub enum NextChange {
 
 /// When the scheduled colour next starts or stops changing, looking a day and a half ahead
 /// a minute at a time. `None` if it never changes (always night without bedtime).
+/// Searches at most once a minute unless the config changes, for the tray to call every poll.
 pub fn next_change(cfg: &Config, now: DateTime<Local>) -> Option<NextChange> {
+    type Key = (i64, Schedule, Color);
+    type Slot = RefCell<Option<(Key, Option<NextChange>)>>;
+    thread_local!(static LAST: Slot = const { RefCell::new(None) });
+    let minute = now.timestamp().div_euclid(60);
+    let key = (minute, cfg.schedule.clone(), cfg.color.clone());
+    LAST.with(|slot| remember(slot, key, || find_next_change(cfg, now)))
+}
+
+fn find_next_change(cfg: &Config, now: DateTime<Local>) -> Option<NextChange> {
     const STEP: TimeDelta = TimeDelta::minutes(1);
     let at = |t: DateTime<Local>| scheduled_setting(cfg, t);
     // Warmer or dimmer counts as warming.
@@ -244,6 +280,33 @@ mod tests {
     use super::*;
 
     const H: f64 = 60.0;
+
+    #[test]
+    fn remember_recomputes_only_for_a_new_key() {
+        let slot = RefCell::new(None);
+        assert_eq!(remember(&slot, 1, || 10), 10);
+        assert_eq!(remember(&slot, 1, || panic!("already known")), 10);
+        assert_eq!(remember(&slot, 2, || 20), 20);
+    }
+
+    #[test]
+    fn next_change_follows_config_edits_and_the_clock() {
+        let mut cfg = Config::default();
+        let noon = friday(0, 12, 0);
+        for (start, now, h) in [("21:00", noon, 21), ("22:00", noon, 22)] {
+            cfg.schedule.night_start = start.into();
+            assert_eq!(
+                next_change(&cfg, now),
+                Some(NextChange::WarmsAt(friday(0, h, 0)))
+            );
+        }
+        assert!(matches!(
+            next_change(&cfg, friday(0, 23, 30)),
+            Some(NextChange::CoolsAt(_))
+        ));
+        cfg.color.night_temperature = cfg.color.day_temperature;
+        assert_eq!(next_change(&cfg, friday(0, 23, 30)), None);
+    }
 
     #[test]
     fn fixed_overnight_window() {
